@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 
 	"go.opentelemetry.io/otel/trace"
 )
@@ -172,13 +173,11 @@ func (e *Engine) recordStepCost(wf *Workflow, c StepCost) error {
 	if wf == nil {
 		return nil
 	}
-	// Token-priced steps (llm/vision) always have their estimate recomputed
-	// from the cost model. Steps that report a precomputed USDEstimate
-	// (tool steps via CostReportingToolRunner) keep it when the token-based
-	// estimate is zero.
-	if est := EstimateUSD(c.Model, c.InputTokens, c.OutputTokens, e.costModel); est != 0 || c.USDEstimate == 0 {
-		c.USDEstimate = est
+	priced, err := e.priceStepCost(c)
+	if err != nil {
+		return err
 	}
+	c = priced
 	wf.AddCost(c)
 
 	// Mirror the cost into the persisted workflow so budgets accumulate
@@ -219,6 +218,21 @@ func (e *Engine) recordStepCost(wf *Workflow, c StepCost) error {
 		return fmt.Errorf("%w: at step %s, spent $%.4f, limit $%.4f", ErrBudgetExceeded, c.StepID, wf.Cost.USDEstimate, e.budgetUSD)
 	}
 	return nil
+}
+
+func (e *Engine) priceStepCost(c StepCost) (StepCost, error) {
+	if c.USDEstimate < 0 || math.IsNaN(c.USDEstimate) || math.IsInf(c.USDEstimate, 0) {
+		return c, fmt.Errorf("step %s: invalid USDEstimate %v", c.StepID, c.USDEstimate)
+	}
+	// Token-priced steps (llm/vision) have their estimate recomputed from the
+	// cost model. A tool runner's explicit positive USDEstimate is the actual
+	// charge and wins over token pricing; tool steps that report no explicit
+	// charge still fall back to token pricing when tokens are present.
+	est := EstimateUSD(c.Model, c.InputTokens, c.OutputTokens, e.costModel)
+	if !(c.Kind == StepTool && c.USDEstimate > 0) && (est != 0 || c.USDEstimate == 0) {
+		c.USDEstimate = est
+	}
+	return c, nil
 }
 
 // wireBreakers sets the engine-scoped breakerRegistry on all outbound executors.

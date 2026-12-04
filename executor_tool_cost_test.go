@@ -3,13 +3,18 @@ package workflow
 import (
 	"context"
 	"errors"
+	"math"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
-// costToolRunner reports a fixed USD cost per call via CostReportingToolRunner.
+// costToolRunner reports a fixed cost per call via CostReportingToolRunner.
 type costToolRunner struct {
 	costPerCall float64
-	calls       int
+	cost        StepCost
+	err         error
+	calls       atomic.Int64
 }
 
 func (r *costToolRunner) Execute(_ context.Context, name string, _ map[string]any) (string, error) {
@@ -17,8 +22,12 @@ func (r *costToolRunner) Execute(_ context.Context, name string, _ map[string]an
 }
 
 func (r *costToolRunner) ExecuteWithCost(_ context.Context, name string, args map[string]any) (string, StepCost, error) {
-	r.calls++
-	return "result from " + name, StepCost{USDEstimate: r.costPerCall}, nil
+	r.calls.Add(1)
+	cost := r.cost
+	if cost == (StepCost{}) {
+		cost = StepCost{USDEstimate: r.costPerCall}
+	}
+	return "result from " + name, cost, r.err
 }
 
 // 1. Two tool steps reporting $0.60 each against a $1.00 budget: the first
@@ -68,8 +77,8 @@ func TestToolExecutor_CostReportingRunner_BudgetExceeded(t *testing.T) {
 	if sc, ok := loaded.Cost.BySteps["t1"]; !ok || sc.Kind != StepTool {
 		t.Errorf("BySteps[t1] = %+v (ok=%v), want Kind=%s", sc, ok, StepTool)
 	}
-	if runner.calls != 2 {
-		t.Errorf("runner calls = %d, want 2", runner.calls)
+	if got := runner.calls.Load(); got != 2 {
+		t.Errorf("runner calls = %d, want 2", got)
 	}
 }
 
@@ -146,5 +155,156 @@ func TestMultiToolRunner_ForwardsCost(t *testing.T) {
 	}
 	if wf.Cost == nil || !floatNearlyEqual(wf.Cost.USDEstimate, 0.25, 1e-9) {
 		t.Errorf("USDEstimate = %+v, want 0.25", wf.Cost)
+	}
+}
+
+// Mutation: remove the ErrBudgetExceeded terminal branch in handleStepError →
+// retry re-runs the paid call (4 calls) or on_error=skip hides the budget failure.
+func TestToolExecutor_BudgetExceededIsTerminal(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	runner := &costToolRunner{costPerCall: 2.00}
+	eng := NewEngine(store, WithToolRunner(runner), WithBudget(1.0))
+
+	wf := NewWorkflow("wf-toolcost-terminal", "n", "o", []Step{
+		{ID: "t1", Kind: StepTool, Config: map[string]any{
+			"tool":     "paid",
+			"on_error": OnErrorSkip,
+			"retry": map[string]any{
+				"max":      float64(3),
+				"delay_ms": float64(1),
+			},
+		}, State: StepPending},
+	})
+	if err := store.Save(wf); err != nil {
+		t.Fatal(err)
+	}
+
+	err := eng.Start(context.Background(), "wf-toolcost-terminal")
+	if !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("Start error = %v, want ErrBudgetExceeded", err)
+	}
+	if got := runner.calls.Load(); got != 1 {
+		t.Errorf("runner calls = %d, want 1 (budget errors must not retry)", got)
+	}
+
+	loaded, ok := store.Load("wf-toolcost-terminal")
+	if !ok {
+		t.Fatal("workflow not found in store")
+	}
+	if loaded.State != StateFailed {
+		t.Errorf("workflow state = %s, want failed", loaded.State)
+	}
+	if !strings.Contains(loaded.Error, ErrBudgetExceeded.Error()) {
+		t.Errorf("workflow error = %q, want ErrBudgetExceeded", loaded.Error)
+	}
+	if got := loaded.GetStep("t1").State; got != StepFailed {
+		t.Errorf("t1 state = %s, want failed", got)
+	}
+}
+
+// Mutation: restore token-price precedence for tool steps in recordStepCost →
+// the runner's explicit $2.00 charge is repriced to about $0.001.
+func TestToolExecutor_RunnerUSDOverridesTokenPricing(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	runner := &costToolRunner{cost: StepCost{
+		Model:       "claude-haiku-4-5",
+		InputTokens: 1000,
+		USDEstimate: 2.00,
+	}}
+	eng := NewEngine(store, WithToolRunner(runner))
+
+	wf := NewWorkflow("wf-tool-usd-precedence", "n", "o", nil)
+	step := &Step{ID: "t1", Kind: StepTool, Config: map[string]any{"tool": "paid"}}
+	ex := eng.executors[StepTool].(*ToolExecutor)
+	if err := ex.Execute(context.Background(), step, wf); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if wf.Cost == nil {
+		t.Fatal("Cost not recorded")
+	}
+	if !floatNearlyEqual(wf.Cost.USDEstimate, 2.00, 1e-9) {
+		t.Errorf("USDEstimate = %f, want runner-reported 2.00", wf.Cost.USDEstimate)
+	}
+	if got := wf.Cost.BySteps["t1"].USDEstimate; !floatNearlyEqual(got, 2.00, 1e-9) {
+		t.Errorf("BySteps[t1].USDEstimate = %f, want runner-reported 2.00", got)
+	}
+}
+
+// Mutation: remove the negative/non-finite USDEstimate validation in
+// recordStepCost → invalid runner charges are recorded and return no error.
+func TestToolExecutor_RejectsInvalidUSDEstimate(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		usd  float64
+	}{
+		{"negative", -0.01},
+		{"nan", math.NaN()},
+		{"positive-infinity", math.Inf(1)},
+		{"negative-infinity", math.Inf(-1)},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := newTestStore(t)
+			runner := &costToolRunner{cost: StepCost{USDEstimate: tc.usd}}
+			eng := NewEngine(store, WithToolRunner(runner))
+
+			wf := NewWorkflow("wf-tool-invalid-usd-"+tc.name, "n", "o", nil)
+			step := &Step{ID: "t1", Kind: StepTool, Config: map[string]any{"tool": "paid"}}
+			ex := eng.executors[StepTool].(*ToolExecutor)
+			if err := ex.Execute(context.Background(), step, wf); err == nil {
+				t.Fatalf("Execute with USDEstimate %v succeeded, want validation error", tc.usd)
+			}
+			if wf.Cost != nil {
+				t.Errorf("Cost = %+v, want nil after rejecting invalid USDEstimate", wf.Cost)
+			}
+		})
+	}
+}
+
+// Mutation: return immediately when ExecuteWithCost reports an error → the
+// charge returned with that error is never recorded and wf.Cost stays nil.
+func TestToolExecutor_RecordsCostWhenCallErrors(t *testing.T) {
+	t.Parallel()
+	callErr := errors.New("paid call failed")
+	store := newTestStore(t)
+	runner := &costToolRunner{costPerCall: 0.75, err: callErr}
+	eng := NewEngine(store, WithToolRunner(runner))
+
+	wf := NewWorkflow("wf-tool-cost-error", "n", "o", nil)
+	step := &Step{ID: "t1", Kind: StepTool, Config: map[string]any{"tool": "paid"}}
+	ex := eng.executors[StepTool].(*ToolExecutor)
+	err := ex.Execute(context.Background(), step, wf)
+	if !errors.Is(err, callErr) {
+		t.Fatalf("Execute error = %v, want wrapped call error", err)
+	}
+	if wf.Cost == nil {
+		t.Fatal("Cost not recorded for a paid call that returned an error")
+	}
+	if !floatNearlyEqual(wf.Cost.USDEstimate, 0.75, 1e-9) {
+		t.Errorf("USDEstimate = %f, want 0.75", wf.Cost.USDEstimate)
+	}
+}
+
+// Mutation: remove the zero-cost guard in ToolExecutor → MultiToolRunner's
+// zero StepCost for a plain runner creates a non-nil Cost with an empty charge.
+func TestMultiToolRunner_PlainRunnerZeroCostNotRecorded(t *testing.T) {
+	t.Parallel()
+	multi := NewMultiToolRunner(&mockToolRunner{results: map[string]string{"echo": "hello"}})
+	store := newTestStore(t)
+	eng := NewEngine(store, WithToolRunner(multi))
+
+	wf := NewWorkflow("wf-multi-zero-cost", "n", "o", nil)
+	step := &Step{ID: "t1", Kind: StepTool, Config: map[string]any{"tool": "echo"}}
+	ex := eng.executors[StepTool].(*ToolExecutor)
+	if err := ex.Execute(context.Background(), step, wf); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if wf.Cost != nil {
+		t.Errorf("Cost = %+v, want nil for a zero-valued StepCost", wf.Cost)
 	}
 }

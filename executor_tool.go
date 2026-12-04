@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -70,8 +71,8 @@ func (e *ToolExecutor) Execute(ctx context.Context, step *Step, wf *Workflow) er
 		}
 		return callErr
 	})
-	if err != nil {
-		return fmt.Errorf("tool %s: %w", toolName, err)
+	if finishErr := e.finishToolCall(wf, step.ID, toolName, cost, reportsCost, err); finishErr != nil {
+		return finishErr
 	}
 
 	step.Result = result
@@ -81,15 +82,30 @@ func (e *ToolExecutor) Execute(ctx context.Context, step *Step, wf *Workflow) er
 	} else {
 		wf.Context[step.ID] = result
 	}
+	return nil
+}
 
-	if reportsCost && e.engine != nil {
-		cost.StepID = step.ID
-		cost.Kind = StepTool
-		if costErr := e.engine.recordStepCost(wf, cost); costErr != nil {
-			return costErr
+func (e *ToolExecutor) finishToolCall(wf *Workflow, stepID, toolName string, cost StepCost, reportsCost bool, callErr error) error {
+	costErr := e.recordToolCost(wf, stepID, cost, reportsCost)
+	if costErr != nil {
+		if callErr != nil {
+			return errors.Join(fmt.Errorf("tool %s: %w", toolName, callErr), costErr)
 		}
+		return costErr
+	}
+	if callErr != nil {
+		return fmt.Errorf("tool %s: %w", toolName, callErr)
 	}
 	return nil
+}
+
+func (e *ToolExecutor) recordToolCost(wf *Workflow, stepID string, cost StepCost, reportsCost bool) error {
+	if !reportsCost || e.engine == nil || cost == (StepCost{}) {
+		return nil
+	}
+	cost.StepID = stepID
+	cost.Kind = StepTool
+	return e.engine.recordStepCost(wf, cost)
 }
 
 // tryParseJSON attempts to parse s as a JSON object or array.
