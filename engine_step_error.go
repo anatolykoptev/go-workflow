@@ -113,9 +113,11 @@ func (e *Engine) handleApprovalRequired(workflowID, stepID string, step *Step, e
 func (e *Engine) handleStepError(workflowID, stepID string, step *Step, w *Workflow, execErr error, endedAt int64) error {
 	maxRetries := step.GetRetryMax()
 	errMsg := execErr.Error()
-	terminalBudgetError := errors.Is(execErr, ErrBudgetExceeded)
+	// Terminal cost errors never retry or route via on_error: the billable call
+	// already ran, so a retry could repeat the charge.
+	terminalCostError := errors.Is(execErr, ErrBudgetExceeded) || errors.Is(execErr, ErrInvalidStepCost)
 
-	if !terminalBudgetError {
+	if !terminalCostError {
 		if didRetry, attempt := e.tryRetry(workflowID, stepID, step, errMsg, endedAt); didRetry {
 			e.getMetrics().StepsRetried.Add(1)
 			// Apply jitter to avoid thundering herd on correlated retries.
@@ -147,7 +149,7 @@ func (e *Engine) handleStepError(workflowID, stepID string, step *Step, w *Workf
 		s.EndedAt = endedAt
 
 		switch {
-		case terminalBudgetError:
+		case terminalCostError:
 			markStepFailed(w, s, stepID, errMsg)
 		case maxRetries > 0 && s.Retries >= maxRetries && onError == OnErrorFail:
 			// Dead letter if retries exhausted and on_error == "fail"

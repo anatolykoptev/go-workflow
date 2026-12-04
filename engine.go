@@ -26,6 +26,11 @@ import (
 // trigger this error fail; partial cost is preserved on Workflow.Cost.
 var ErrBudgetExceeded = errors.New("workflow budget exceeded")
 
+// ErrInvalidStepCost is returned when a cost-bearing executor reports a
+// malformed USD estimate (negative, NaN, or infinite). It is terminal because
+// the billable operation may already have run; retrying could repeat the charge.
+var ErrInvalidStepCost = errors.New("invalid step cost")
+
 // usdToMicrocents scales a dollars float to integer micro-cents (USD * 1e6)
 // with rounding. Microcents preserve sub-cent precision so cheap models
 // (Haiku/Flash, where a single call may cost <$0.01) still move the metric.
@@ -222,7 +227,7 @@ func (e *Engine) recordStepCost(wf *Workflow, c StepCost) error {
 
 func (e *Engine) priceStepCost(c StepCost) (StepCost, error) {
 	if c.USDEstimate < 0 || math.IsNaN(c.USDEstimate) || math.IsInf(c.USDEstimate, 0) {
-		return c, fmt.Errorf("step %s: invalid USDEstimate %v", c.StepID, c.USDEstimate)
+		return c, fmt.Errorf("%w: step %s: invalid USDEstimate %v", ErrInvalidStepCost, c.StepID, c.USDEstimate)
 	}
 	// Token-priced steps (llm/vision) have their estimate recomputed from the
 	// cost model. A tool runner's explicit positive USDEstimate is the actual

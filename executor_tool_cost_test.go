@@ -266,6 +266,64 @@ func TestToolExecutor_RejectsInvalidUSDEstimate(t *testing.T) {
 	}
 }
 
+// Mutation: drop ErrInvalidStepCost from the terminalCostError condition in
+// handleStepError → the malformed post-call charge is retried (4 calls) and
+// on_error routing skips the step instead of failing it terminally.
+func TestToolExecutor_InvalidUSDEstimateIsTerminal(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		usd  float64
+	}{
+		{"nan", math.NaN()},
+		{"negative", -1},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := newTestStore(t)
+			runner := &costToolRunner{cost: StepCost{USDEstimate: tc.usd}}
+			eng := NewEngine(store, WithToolRunner(runner))
+
+			wfID := "wf-tool-invalid-terminal-" + tc.name
+			wf := NewWorkflow(wfID, "n", "o", []Step{
+				{ID: "t1", Kind: StepTool, Config: map[string]any{
+					"tool":     "paid",
+					"on_error": OnErrorSkip,
+					"retry": map[string]any{
+						"max":      float64(3),
+						"delay_ms": float64(1),
+					},
+				}, State: StepPending},
+			})
+			if err := store.Save(wf); err != nil {
+				t.Fatal(err)
+			}
+
+			err := eng.Start(context.Background(), wfID)
+			if !errors.Is(err, ErrInvalidStepCost) {
+				t.Fatalf("Start error = %v, want ErrInvalidStepCost", err)
+			}
+			if got := runner.calls.Load(); got != 1 {
+				t.Errorf("runner calls = %d, want 1 (invalid cost must not retry)", got)
+			}
+
+			loaded, ok := store.Load(wfID)
+			if !ok {
+				t.Fatal("workflow not found in store")
+			}
+			step := loaded.GetStep("t1")
+			if step == nil {
+				t.Fatal("step t1 not found in stored workflow")
+			}
+			if got := step.State; got != StepFailed {
+				t.Errorf("t1 state = %s, want failed", got)
+			}
+		})
+	}
+}
+
 // Mutation: return immediately when ExecuteWithCost reports an error → the
 // charge returned with that error is never recorded and wf.Cost stays nil.
 func TestToolExecutor_RecordsCostWhenCallErrors(t *testing.T) {
