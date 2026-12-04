@@ -11,10 +11,23 @@ type ToolRunner interface {
 	Execute(ctx context.Context, name string, args map[string]any) (string, error)
 }
 
+// CostReportingToolRunner is an optional extension of ToolRunner for runners
+// that know the dollar cost of a tool call (e.g. a paid API). The executor
+// probes for this interface — mirroring how vision probes VisionCapable — and
+// feeds the returned StepCost into the same recordStepCost path used by llm
+// and image steps, so Workflow.Cost and WithBudget accounting apply to tool
+// steps as well. Runners that do not implement it execute unchanged with zero
+// recorded cost. The executor overrides StepID and Kind on the returned cost;
+// the runner only needs to fill in USDEstimate (and optionally tokens/model).
+type CostReportingToolRunner interface {
+	ExecuteWithCost(ctx context.Context, name string, args map[string]any) (string, StepCost, error)
+}
+
 // ToolExecutor calls a registered tool and stores the result in workflow context.
 type ToolExecutor struct {
 	runner   ToolRunner
 	breakers *breakerRegistry // nil = disabled (e.g. in unit tests)
+	engine   *Engine          // back-reference for cost recording (set by NewEngine)
 }
 
 func NewToolExecutor(runner ToolRunner) *ToolExecutor {
@@ -46,9 +59,15 @@ func (e *ToolExecutor) Execute(ctx context.Context, step *Step, wf *Workflow) er
 	}
 
 	var result string
+	var cost StepCost
+	costRunner, reportsCost := e.runner.(CostReportingToolRunner)
 	err := e.breakers.call("tool:"+toolName, func() error {
 		var callErr error
-		result, callErr = e.runner.Execute(callCtx, toolName, args)
+		if reportsCost {
+			result, cost, callErr = costRunner.ExecuteWithCost(callCtx, toolName, args)
+		} else {
+			result, callErr = e.runner.Execute(callCtx, toolName, args)
+		}
 		return callErr
 	})
 	if err != nil {
@@ -61,6 +80,14 @@ func (e *ToolExecutor) Execute(ctx context.Context, step *Step, wf *Workflow) er
 		wf.Context[step.ID] = parsed
 	} else {
 		wf.Context[step.ID] = result
+	}
+
+	if reportsCost && e.engine != nil {
+		cost.StepID = step.ID
+		cost.Kind = StepTool
+		if costErr := e.engine.recordStepCost(wf, cost); costErr != nil {
+			return costErr
+		}
 	}
 	return nil
 }

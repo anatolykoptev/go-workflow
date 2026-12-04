@@ -117,6 +117,9 @@ func NewEngine(store *WorkflowStore, opts ...EngineOption) *Engine {
 	if ex, ok := e.executors[StepLLM].(*LLMExecutor); ok {
 		ex.engine = e
 	}
+	if ex, ok := e.executors[StepTool].(*ToolExecutor); ok {
+		ex.engine = e
+	}
 
 	// Wire engine-scoped breaker registry into all outbound executors.
 	// Extracted to wireBreakers to keep NewEngine under the cyclop complexity limit.
@@ -169,8 +172,31 @@ func (e *Engine) recordStepCost(wf *Workflow, c StepCost) error {
 	if wf == nil {
 		return nil
 	}
-	c.USDEstimate = EstimateUSD(c.Model, c.InputTokens, c.OutputTokens, e.costModel)
+	// Token-priced steps (llm/vision) always have their estimate recomputed
+	// from the cost model. Steps that report a precomputed USDEstimate
+	// (tool steps via CostReportingToolRunner) keep it when the token-based
+	// estimate is zero.
+	if est := EstimateUSD(c.Model, c.InputTokens, c.OutputTokens, e.costModel); est != 0 || c.USDEstimate == 0 {
+		c.USDEstimate = est
+	}
 	wf.AddCost(c)
+
+	// Mirror the cost into the persisted workflow so budgets accumulate
+	// across steps — the in-memory wf is a per-step clone that is discarded
+	// after execution. Best-effort: a missing workflow means the executor
+	// was invoked directly (unit tests), where only the in-memory copy matters.
+	if e.store != nil {
+		if merr := e.store.Modify(wf.ID, func(persisted *Workflow) {
+			persisted.AddCost(c)
+		}); merr != nil {
+			e.log().Debug("cost mirror to store failed",
+				"component", "workflow",
+				"workflow", wf.ID,
+				"step", c.StepID,
+				"error", merr.Error(),
+			)
+		}
+	}
 
 	if m := e.getMetrics(); m != nil {
 		m.WorkflowTokensInputTotal.Add(c.InputTokens)

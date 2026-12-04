@@ -203,7 +203,7 @@ fmt.Printf("Total: %d in / %d out tokens, $%.4f, %d images\n",
     wf.Cost.InputTokens, wf.Cost.OutputTokens, wf.Cost.USDEstimate, wf.Cost.ImagesRendered)
 ```
 
-Optional ceiling: `workflow.WithBudget(0.50)` aborts when the running total exceeds $0.50, surfacing `ErrBudgetExceeded`. Pricing comes from `DefaultCostModel`; override with `WithCostModel(custom)`.
+Optional ceiling: `workflow.WithBudget(0.50)` aborts when the running total exceeds $0.50, surfacing `ErrBudgetExceeded`. Pricing comes from `DefaultCostModel`; override with `WithCostModel(custom)`. Tool steps count toward the same total when the runner implements the optional `CostReportingToolRunner` interface (`ExecuteWithCost`); plain `ToolRunner`s are unchanged and report zero cost.
 
 ## Retry & Timeout
 

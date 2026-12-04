@@ -48,3 +48,19 @@ func (m *MultiToolRunner) Execute(ctx context.Context, name string, args map[str
 	}
 	return "", fmt.Errorf("tool %q: no runner registered", name)
 }
+
+// ExecuteWithCost routes the tool call like Execute, forwarding to the inner
+// runner's ExecuteWithCost when it implements CostReportingToolRunner.
+// Plain inner runners yield a zero StepCost — behaviour is unchanged for them.
+func (m *MultiToolRunner) ExecuteWithCost(ctx context.Context, name string, args map[string]any) (string, StepCost, error) {
+	for _, nr := range m.runners {
+		if nr.tools == nil || nr.tools[name] {
+			if cr, ok := nr.runner.(CostReportingToolRunner); ok {
+				return cr.ExecuteWithCost(ctx, name, args)
+			}
+			result, err := nr.runner.Execute(ctx, name, args)
+			return result, StepCost{}, err
+		}
+	}
+	return "", StepCost{}, fmt.Errorf("tool %q: no runner registered", name)
+}
