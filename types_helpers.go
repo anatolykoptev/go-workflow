@@ -171,6 +171,16 @@ func (w *Workflow) Clone() *Workflow {
 	}
 	cp.Context = deepCloneMap(w.Context)
 	cp.AllowedTools = slices.Clone(w.AllowedTools)
+	if w.Cost != nil {
+		costCp := *w.Cost
+		if w.Cost.BySteps != nil {
+			costCp.BySteps = make(map[string]StepCost, len(w.Cost.BySteps))
+			for id, sc := range w.Cost.BySteps {
+				costCp.BySteps[id] = sc
+			}
+		}
+		cp.Cost = &costCp
+	}
 	return &cp
 }
 

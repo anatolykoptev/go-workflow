@@ -161,17 +161,21 @@ func applyStepFailure(w *Workflow, stepID, errMsg string) bool {
 		return true
 
 	default:
-		s.State = StepFailed
-		s.Error = errMsg
-		// Preserve the first failure cause; an always_run cleanup step's failure
-		// must not mask the original error. The workflow-level err return in
-		// RunToCompletion already preserves the first error; mirror it on the
-		// persisted field.
-		if w.State != StateFailed || w.Error == "" {
-			w.State = StateFailed
-			w.Error = fmt.Sprintf("step %s failed: %s", stepID, errMsg)
-		}
+		markStepFailed(w, s, stepID, errMsg)
 		return false
+	}
+}
+
+func markStepFailed(w *Workflow, s *Step, stepID, errMsg string) {
+	s.State = StepFailed
+	s.Error = errMsg
+	// Preserve the first failure cause; an always_run cleanup step's failure
+	// must not mask the original error. The workflow-level err return in
+	// RunToCompletion already preserves the first error; mirror it on the
+	// persisted field.
+	if w.State != StateFailed || w.Error == "" {
+		w.State = StateFailed
+		w.Error = fmt.Sprintf("step %s failed: %s", stepID, errMsg)
 	}
 }
 

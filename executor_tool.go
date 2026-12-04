@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -11,10 +12,23 @@ type ToolRunner interface {
 	Execute(ctx context.Context, name string, args map[string]any) (string, error)
 }
 
+// CostReportingToolRunner is an optional extension of ToolRunner for runners
+// that know the dollar cost of a tool call (e.g. a paid API). The executor
+// probes for this interface — mirroring how vision probes VisionCapable — and
+// feeds the returned StepCost into the same recordStepCost path used by llm
+// and image steps, so Workflow.Cost and WithBudget accounting apply to tool
+// steps as well. Runners that do not implement it execute unchanged with zero
+// recorded cost. The executor overrides StepID and Kind on the returned cost;
+// the runner only needs to fill in USDEstimate (and optionally tokens/model).
+type CostReportingToolRunner interface {
+	ExecuteWithCost(ctx context.Context, name string, args map[string]any) (string, StepCost, error)
+}
+
 // ToolExecutor calls a registered tool and stores the result in workflow context.
 type ToolExecutor struct {
 	runner   ToolRunner
 	breakers *breakerRegistry // nil = disabled (e.g. in unit tests)
+	engine   *Engine          // back-reference for cost recording (set by NewEngine)
 }
 
 func NewToolExecutor(runner ToolRunner) *ToolExecutor {
@@ -46,13 +60,19 @@ func (e *ToolExecutor) Execute(ctx context.Context, step *Step, wf *Workflow) er
 	}
 
 	var result string
+	var cost StepCost
+	costRunner, reportsCost := e.runner.(CostReportingToolRunner)
 	err := e.breakers.call("tool:"+toolName, func() error {
 		var callErr error
-		result, callErr = e.runner.Execute(callCtx, toolName, args)
+		if reportsCost {
+			result, cost, callErr = costRunner.ExecuteWithCost(callCtx, toolName, args)
+		} else {
+			result, callErr = e.runner.Execute(callCtx, toolName, args)
+		}
 		return callErr
 	})
-	if err != nil {
-		return fmt.Errorf("tool %s: %w", toolName, err)
+	if finishErr := e.finishToolCall(wf, step.ID, toolName, cost, reportsCost, err); finishErr != nil {
+		return finishErr
 	}
 
 	step.Result = result
@@ -63,6 +83,29 @@ func (e *ToolExecutor) Execute(ctx context.Context, step *Step, wf *Workflow) er
 		wf.Context[step.ID] = result
 	}
 	return nil
+}
+
+func (e *ToolExecutor) finishToolCall(wf *Workflow, stepID, toolName string, cost StepCost, reportsCost bool, callErr error) error {
+	costErr := e.recordToolCost(wf, stepID, cost, reportsCost)
+	if costErr != nil {
+		if callErr != nil {
+			return errors.Join(fmt.Errorf("tool %s: %w", toolName, callErr), costErr)
+		}
+		return costErr
+	}
+	if callErr != nil {
+		return fmt.Errorf("tool %s: %w", toolName, callErr)
+	}
+	return nil
+}
+
+func (e *ToolExecutor) recordToolCost(wf *Workflow, stepID string, cost StepCost, reportsCost bool) error {
+	if !reportsCost || e.engine == nil || cost == (StepCost{}) {
+		return nil
+	}
+	cost.StepID = stepID
+	cost.Kind = StepTool
+	return e.engine.recordStepCost(wf, cost)
 }
 
 // tryParseJSON attempts to parse s as a JSON object or array.

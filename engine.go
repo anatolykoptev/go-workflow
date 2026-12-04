@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 
 	"go.opentelemetry.io/otel/trace"
 )
@@ -24,6 +25,11 @@ import (
 // running USD total exceeds the engine's configured budget. Workflows that
 // trigger this error fail; partial cost is preserved on Workflow.Cost.
 var ErrBudgetExceeded = errors.New("workflow budget exceeded")
+
+// ErrInvalidStepCost is returned when a cost-bearing executor reports a
+// malformed USD estimate (negative, NaN, or infinite). It is terminal because
+// the billable operation may already have run; retrying could repeat the charge.
+var ErrInvalidStepCost = errors.New("invalid step cost")
 
 // usdToMicrocents scales a dollars float to integer micro-cents (USD * 1e6)
 // with rounding. Microcents preserve sub-cent precision so cheap models
@@ -117,6 +123,9 @@ func NewEngine(store *WorkflowStore, opts ...EngineOption) *Engine {
 	if ex, ok := e.executors[StepLLM].(*LLMExecutor); ok {
 		ex.engine = e
 	}
+	if ex, ok := e.executors[StepTool].(*ToolExecutor); ok {
+		ex.engine = e
+	}
 
 	// Wire engine-scoped breaker registry into all outbound executors.
 	// Extracted to wireBreakers to keep NewEngine under the cyclop complexity limit.
@@ -169,8 +178,29 @@ func (e *Engine) recordStepCost(wf *Workflow, c StepCost) error {
 	if wf == nil {
 		return nil
 	}
-	c.USDEstimate = EstimateUSD(c.Model, c.InputTokens, c.OutputTokens, e.costModel)
+	priced, err := e.priceStepCost(c)
+	if err != nil {
+		return err
+	}
+	c = priced
 	wf.AddCost(c)
+
+	// Mirror the cost into the persisted workflow so budgets accumulate
+	// across steps — the in-memory wf is a per-step clone that is discarded
+	// after execution. Best-effort: a missing workflow means the executor
+	// was invoked directly (unit tests), where only the in-memory copy matters.
+	if e.store != nil {
+		if merr := e.store.Modify(wf.ID, func(persisted *Workflow) {
+			persisted.AddCost(c)
+		}); merr != nil {
+			e.log().Debug("cost mirror to store failed",
+				"component", "workflow",
+				"workflow", wf.ID,
+				"step", c.StepID,
+				"error", merr.Error(),
+			)
+		}
+	}
 
 	if m := e.getMetrics(); m != nil {
 		m.WorkflowTokensInputTotal.Add(c.InputTokens)
@@ -193,6 +223,21 @@ func (e *Engine) recordStepCost(wf *Workflow, c StepCost) error {
 		return fmt.Errorf("%w: at step %s, spent $%.4f, limit $%.4f", ErrBudgetExceeded, c.StepID, wf.Cost.USDEstimate, e.budgetUSD)
 	}
 	return nil
+}
+
+func (e *Engine) priceStepCost(c StepCost) (StepCost, error) {
+	if c.USDEstimate < 0 || math.IsNaN(c.USDEstimate) || math.IsInf(c.USDEstimate, 0) {
+		return c, fmt.Errorf("%w: step %s: invalid USDEstimate %v", ErrInvalidStepCost, c.StepID, c.USDEstimate)
+	}
+	// Token-priced steps (llm/vision) have their estimate recomputed from the
+	// cost model. A tool runner's explicit positive USDEstimate is the actual
+	// charge and wins over token pricing; tool steps that report no explicit
+	// charge still fall back to token pricing when tokens are present.
+	est := EstimateUSD(c.Model, c.InputTokens, c.OutputTokens, e.costModel)
+	if !(c.Kind == StepTool && c.USDEstimate > 0) && (est != 0 || c.USDEstimate == 0) {
+		c.USDEstimate = est
+	}
+	return c, nil
 }
 
 // wireBreakers sets the engine-scoped breakerRegistry on all outbound executors.

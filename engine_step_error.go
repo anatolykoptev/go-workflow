@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -112,23 +113,28 @@ func (e *Engine) handleApprovalRequired(workflowID, stepID string, step *Step, e
 func (e *Engine) handleStepError(workflowID, stepID string, step *Step, w *Workflow, execErr error, endedAt int64) error {
 	maxRetries := step.GetRetryMax()
 	errMsg := execErr.Error()
+	// Terminal cost errors never retry or route via on_error: the billable call
+	// already ran, so a retry could repeat the charge.
+	terminalCostError := errors.Is(execErr, ErrBudgetExceeded) || errors.Is(execErr, ErrInvalidStepCost)
 
-	if didRetry, attempt := e.tryRetry(workflowID, stepID, step, errMsg, endedAt); didRetry {
-		e.getMetrics().StepsRetried.Add(1)
-		// Apply jitter to avoid thundering herd on correlated retries.
-		// retryAfterFloor honors upstream Retry-After hints (e.g. 429 responses).
-		delay := calculateBackoffWithJitter(step.GetRetryDelayMS(), attempt, step.GetBackoffMultiplier(), step.GetMaxDelayMS())
-		delay = retryAfterFloor(delay, execErr)
-		e.log().Info("step retrying",
-			"component", "workflow",
-			"workflow", workflowID,
-			"step", stepID,
-			"attempt", attempt,
-			"max", maxRetries,
-			"delay_ms", delay,
-		)
-		time.Sleep(time.Duration(delay) * time.Millisecond)
-		return nil
+	if !terminalCostError {
+		if didRetry, attempt := e.tryRetry(workflowID, stepID, step, errMsg, endedAt); didRetry {
+			e.getMetrics().StepsRetried.Add(1)
+			// Apply jitter to avoid thundering herd on correlated retries.
+			// retryAfterFloor honors upstream Retry-After hints (e.g. 429 responses).
+			delay := calculateBackoffWithJitter(step.GetRetryDelayMS(), attempt, step.GetBackoffMultiplier(), step.GetMaxDelayMS())
+			delay = retryAfterFloor(delay, execErr)
+			e.log().Info("step retrying",
+				"component", "workflow",
+				"workflow", workflowID,
+				"step", stepID,
+				"attempt", attempt,
+				"max", maxRetries,
+				"delay_ms", delay,
+			)
+			time.Sleep(time.Duration(delay) * time.Millisecond)
+			return nil
+		}
 	}
 
 	// Retries exhausted or conditional retry declined — check on_error routing
@@ -142,17 +148,20 @@ func (e *Engine) handleStepError(workflowID, stepID string, step *Step, w *Workf
 		}
 		s.EndedAt = endedAt
 
-		// Dead letter if retries exhausted and on_error == "fail"
-		if maxRetries > 0 && s.Retries >= maxRetries && onError == OnErrorFail {
+		switch {
+		case terminalCostError:
+			markStepFailed(w, s, stepID, errMsg)
+		case maxRetries > 0 && s.Retries >= maxRetries && onError == OnErrorFail:
+			// Dead letter if retries exhausted and on_error == "fail"
 			s.State = StepDeadLettered
 			s.Error = errMsg
 			w.State = StateFailed
 			w.Error = fmt.Sprintf("step %s dead-lettered: %s", stepID, errMsg)
 			e.getMetrics().StepsDeadLettered.Add(1)
 			return
+		default:
+			handled = applyStepFailure(w, stepID, errMsg)
 		}
-
-		handled = applyStepFailure(w, stepID, errMsg)
 		w.UpdatedAt = time.Now().UnixMilli()
 	})
 
