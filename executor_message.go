@@ -41,7 +41,7 @@ func (e *MessageExecutor) Execute(_ context.Context, step *Step, wf *Workflow) e
 
 	// Fallback: if bus is nil, log to stdout and complete successfully
 	if e.bus == nil {
-		slog.Info("workflow message", slog.String("step", step.ID), slog.String("text", content))
+		slog.Info("workflow message", slog.String("step", step.ID), slog.String("workflow", wf.ID), slog.Int("content_length", len(content)))
 		step.Result = content
 		wf.Context[step.ID] = content
 		return nil
@@ -50,7 +50,7 @@ func (e *MessageExecutor) Execute(_ context.Context, step *Step, wf *Workflow) e
 	// Parse owner (format: "channel:chatID")
 	channel, chatID := ParseOwner(wf.Owner)
 	if channel == "" || chatID == "" {
-		slog.Info("workflow message (no owner)", slog.String("step", step.ID), slog.String("text", content))
+		slog.Info("workflow message (no owner)", slog.String("step", step.ID), slog.String("workflow", wf.ID), slog.Int("content_length", len(content)))
 		step.Result = content
 		wf.Context[step.ID] = content
 		return nil
