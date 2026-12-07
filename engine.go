@@ -188,17 +188,28 @@ func (e *Engine) recordStepCost(wf *Workflow, c StepCost) error {
 	// Mirror the cost into the persisted workflow so budgets accumulate
 	// across steps — the in-memory wf is a per-step clone that is discarded
 	// after execution. Best-effort: a missing workflow means the executor
-	// was invoked directly (unit tests), where only the in-memory copy matters.
+	// was invoked directly (unit tests), where only the in-memory copy matters;
+	// other failures leave the persisted total under-counted and are warned.
 	if e.store != nil {
 		if merr := e.store.Modify(wf.ID, func(persisted *Workflow) {
 			persisted.AddCost(c)
 		}); merr != nil {
-			e.log().Debug("cost mirror to store failed",
-				"component", "workflow",
-				"workflow", wf.ID,
-				"step", c.StepID,
-				"error", merr.Error(),
-			)
+			if _, found := e.store.Load(wf.ID); found {
+				e.log().Warn("cost mirror to store failed",
+					"component", "workflow",
+					"workflow", wf.ID,
+					"step", c.StepID,
+					"error", merr.Error(),
+					"budget_usd", e.budgetUSD,
+				)
+			} else {
+				e.log().Debug("cost mirror to store failed",
+					"component", "workflow",
+					"workflow", wf.ID,
+					"step", c.StepID,
+					"error", merr.Error(),
+				)
+			}
 		}
 	}
 
