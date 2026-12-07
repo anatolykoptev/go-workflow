@@ -1,9 +1,12 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -289,3 +292,43 @@ func TestCostMetrics_Increment(t *testing.T) {
 		t.Errorf("WorkflowImagesRenderedTotal = %d, want 1", m.WorkflowImagesRenderedTotal.Load())
 	}
 }
+
+type failingModifyBackend struct {
+	*memBackend
+}
+
+func (b *failingModifyBackend) Modify(_ string, _ func(w *Workflow)) error {
+	return errors.New("disk full")
+}
+
+func TestRecordStepCost_StoreMirrorFailureIsWarned(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	store := NewWorkflowStore(&failingModifyBackend{&memBackend{wf: map[string]*Workflow{}}})
+	wf := NewWorkflow("wf-mirror-fail", "n", "o", nil)
+	if err := store.Save(wf); err != nil {
+		t.Fatalf("save workflow: %v", err)
+	}
+	eng := NewEngine(store, WithBudget(1.0), WithLogger(slog.New(slog.NewTextHandler(&buf, nil))))
+
+	err := eng.recordStepCost(wf, StepCost{
+		StepID: "s1", Kind: StepLLM, Model: "claude-haiku-4-5",
+		InputTokens: 1000, OutputTokens: 1000, // costs 0.006
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if wf.Cost == nil || !floatNearlyEqual(wf.Cost.USDEstimate, 0.006, 1e-9) {
+		t.Errorf("expected in-memory charge of 0.006, got %+v", wf.Cost)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "level=WARN") {
+		t.Errorf("expected WARN log, got %q", out)
+	}
+	if !strings.Contains(out, "cost mirror to store failed") {
+		t.Errorf("expected mirror failure message, got %q", out)
+	}
+}
+
+// Mutation: changing the Warn back to Debug in recordStepCost makes
+// TestRecordStepCost_StoreMirrorFailureIsWarned fail on the level assertion.
