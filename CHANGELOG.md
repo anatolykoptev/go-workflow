@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.22.0](https://github.com/anatolykoptev/go-workflow/compare/v0.21.2...v0.22.0) (2026-12-07)
+
+
+### Features
+
+* **tool:** tool steps can report cost toward WithBudget ([#66](https://github.com/anatolykoptev/go-workflow/issues/66)) ([#67](https://github.com/anatolykoptev/go-workflow/issues/67)) ([37fda13](https://github.com/anatolykoptev/go-workflow/commit/37fda1324d60ef1b59ef105bdf54fdfd4ea43cda))
+
+
+### Bug Fixes
+
+* **engine:** warn when a step cost cannot be mirrored to the store ([#69](https://github.com/anatolykoptev/go-workflow/issues/69)) ([3868fd0](https://github.com/anatolykoptev/go-workflow/commit/3868fd08cf55a51885fdaabdfa7c3fde211b5571))
+* **executor:** message executor logs content length, not the message text ([#70](https://github.com/anatolykoptev/go-workflow/issues/70)) ([06f6d77](https://github.com/anatolykoptev/go-workflow/commit/06f6d773f50ebb0d49ae43ddf5f5ed81b3206e97))
+
+
+### Documentation
+
+* bring repository documents up to the repo-standards set ([#59](https://github.com/anatolykoptev/go-workflow/issues/59)) ([655340f](https://github.com/anatolykoptev/go-workflow/commit/655340f2f09d266f9022ef3b098bee489bbd4b67))
+
 ## [0.21.2](https://github.com/anatolykoptev/go-workflow/compare/v0.21.1...v0.21.2) (2026-10-15)
 
 
