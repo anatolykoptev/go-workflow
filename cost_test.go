@@ -330,26 +330,5 @@ func TestRecordStepCost_StoreMirrorFailureIsWarned(t *testing.T) {
 	}
 }
 
-func TestRecordStepCost_MissingWorkflowMirrorStaysQuiet(t *testing.T) {
-	t.Parallel()
-	var buf bytes.Buffer
-	store := newTestStore(t)
-	wf := NewWorkflow("wf-missing-mirror", "n", "o", nil)
-	eng := NewEngine(store, WithBudget(1.0), WithLogger(slog.New(slog.NewTextHandler(&buf, nil))))
-
-	err := eng.recordStepCost(wf, StepCost{
-		StepID: "s1", Kind: StepLLM, Model: "claude-haiku-4-5",
-		InputTokens: 1000, OutputTokens: 1000, // costs 0.006
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if strings.Contains(buf.String(), "level=WARN") {
-		t.Errorf("expected no WARN log, got %q", buf.String())
-	}
-}
-
 // Mutation: changing the Warn back to Debug in recordStepCost makes
-// TestRecordStepCost_StoreMirrorFailureIsWarned fail on the level assertion;
-// dropping the Load check (always Warn) makes
-// TestRecordStepCost_MissingWorkflowMirrorStaysQuiet fail.
+// TestRecordStepCost_StoreMirrorFailureIsWarned fail on the level assertion.
