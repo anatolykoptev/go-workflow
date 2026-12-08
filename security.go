@@ -141,6 +141,8 @@ func MaskSecretsInMap(m map[string]any) map[string]any {
 
 // ResolveSecretRef resolves a secret reference like $SECRET{name} from environment.
 // Returns the original string if the reference is not found.
+//
+// Deprecated: nothing in the engine calls it, and it reads the process environment for any caller-supplied text, so a future caller that passes it untrusted input would reopen an environment-read path. Scheduled for removal in the next minor release; there is no replacement.
 func ResolveSecretRef(s string) string {
 	re := regexp.MustCompile(`\$SECRET\{(\w+)\}`)
 	return re.ReplaceAllStringFunc(s, func(match string) string {

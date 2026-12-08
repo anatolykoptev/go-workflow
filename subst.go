@@ -151,8 +151,10 @@ func warnDeprecatedMarker(match, kind, name string) {
 }
 
 // envOrKeep returns the value of env var name when set and non-empty, else
-// keep. It is the only environment lookup in the package and is reached only
-// from substituter.str, i.e. on template-author text at instantiation.
+// keep. It is the only environment lookup the engine reaches — from
+// substituter.str, i.e. on template-author text at instantiation; the
+// exported ResolveSecretRef also reads the environment but is deprecated
+// and unused.
 func envOrKeep(name, keep string) string {
 	if val := os.Getenv(name); val != "" {
 		return val
