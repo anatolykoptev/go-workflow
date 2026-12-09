@@ -5,24 +5,76 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 )
 
 // The message text must never reach the log; only its length does. The text
 // must still reach the user and the step result.
 //
-// Mutation: put slog.String("text", content) back into either log call in
-// executor_message.go — the tests below must then fail by assertion.
+// Mutation: the tests below must fail by assertion when (1) either log call
+// includes slog.String("text", content[:6]) or the full content, (2) the
+// no-owner log call drops its workflow attribute, or (3) the no-owner branch
+// publishes before logging.
 
 const secretPayload = "SECRET-PAYLOAD-123"
 
-func swapDefaultLogger(t *testing.T) *bytes.Buffer {
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func swapDefaultLogger(t *testing.T) *lockedBuffer {
 	t.Helper()
-	var buf bytes.Buffer
+	buf := &lockedBuffer{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	return &buf
+	return buf
+}
+
+func assertNoMessageText(t *testing.T, out string) {
+	t.Helper()
+	if strings.Contains(out, secretPayload) {
+		t.Errorf("log contains message text: %s", out)
+	}
+	if prefix := secretPayload[:6]; strings.Contains(out, prefix) {
+		t.Errorf("log contains message text prefix %q: %s", prefix, out)
+	}
+}
+
+func assertSingleLogRecord(t *testing.T, out, message string) {
+	t.Helper()
+	quotedMessage := `msg="` + message + `"`
+	matches := 0
+	matchedLine := ""
+	for line := range strings.Lines(strings.TrimSpace(out)) {
+		if strings.Contains(line, quotedMessage) {
+			matches++
+			matchedLine = line
+		}
+	}
+	if matches != 1 {
+		t.Errorf("log contains %d records with %s, want exactly one: %s", matches, quotedMessage, out)
+		return
+	}
+	for _, attr := range []string{"step=m1", "workflow=wf1"} {
+		if !strings.Contains(matchedLine, attr) {
+			t.Errorf("log record missing %s: %s", attr, matchedLine)
+		}
+	}
 }
 
 func TestMessageExecutor_NilBusLogsLengthNotText(t *testing.T) {
@@ -33,9 +85,8 @@ func TestMessageExecutor_NilBusLogsLengthNotText(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	if strings.Contains(out, secretPayload) {
-		t.Errorf("log contains message text: %s", out)
-	}
+	assertNoMessageText(t, out)
+	assertSingleLogRecord(t, out, "workflow message")
 	if !strings.Contains(out, "content_length=18") {
 		t.Errorf("log missing content_length=18: %s", out)
 	}
@@ -53,11 +104,13 @@ func TestMessageExecutor_NoOwnerLogsLengthNotText(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	if strings.Contains(out, secretPayload) {
-		t.Errorf("log contains message text: %s", out)
-	}
+	assertNoMessageText(t, out)
+	assertSingleLogRecord(t, out, "workflow message (no owner)")
 	if !strings.Contains(out, "content_length=18") {
 		t.Errorf("log missing content_length=18: %s", out)
+	}
+	if len(bus.msgs) != 0 {
+		t.Errorf("published %d messages with empty owner, want none: %#v", len(bus.msgs), bus.msgs)
 	}
 	if step.Result != secretPayload {
 		t.Errorf("step.Result = %v, want full text %q (behaviour must not change)", step.Result, secretPayload)
